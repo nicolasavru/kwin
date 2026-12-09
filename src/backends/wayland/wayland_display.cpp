@@ -36,6 +36,7 @@
 #include "color_manager.h"
 
 // Generated in src/wayland.
+#include "wayland-content-type-v1-client-protocol.h"
 #include "wayland-fractional-scale-v1-client-protocol.h"
 #include "wayland-keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
 #include "wayland-linux-dmabuf-v1-client-protocol.h"
@@ -191,6 +192,9 @@ WaylandDisplay::~WaylandDisplay()
     if (m_presentationTime) {
         wp_presentation_destroy(m_presentationTime);
     }
+    if (m_contentTypeManager) {
+        wp_content_type_manager_v1_destroy(m_contentTypeManager);
+    }
     if (m_tearingControl) {
         wp_tearing_control_manager_v1_destroy(m_tearingControl);
     }
@@ -339,6 +343,11 @@ wp_presentation *WaylandDisplay::presentationTime() const
     return m_presentationTime;
 }
 
+wp_content_type_manager_v1 *WaylandDisplay::contentTypeManager() const
+{
+    return m_contentTypeManager;
+}
+
 wp_tearing_control_manager_v1 *WaylandDisplay::tearingControl() const
 {
     return m_tearingControl;
@@ -412,6 +421,8 @@ void WaylandDisplay::registry_global(void *data, wl_registry *registry, uint32_t
         display->m_linuxDmabuf = std::make_unique<WaylandClient::LinuxDmabufV1>(registry, name, std::min(version, 4u));
     } else if (strcmp(interface, wp_presentation_interface.name) == 0) {
         display->m_presentationTime = reinterpret_cast<wp_presentation *>(wl_registry_bind(registry, name, &wp_presentation_interface, std::min(version, 2u)));
+    } else if (strcmp(interface, wp_content_type_manager_v1_interface.name) == 0) {
+        display->m_contentTypeManager = reinterpret_cast<wp_content_type_manager_v1 *>(wl_registry_bind(registry, name, &wp_content_type_manager_v1_interface, 1));
     } else if (strcmp(interface, wp_tearing_control_manager_v1_interface.name) == 0) {
         display->m_tearingControl = reinterpret_cast<wp_tearing_control_manager_v1 *>(wl_registry_bind(registry, name, &wp_tearing_control_manager_v1_interface, 1));
     } else if (strcmp(interface, wp_color_manager_v1_interface.name) == 0) {

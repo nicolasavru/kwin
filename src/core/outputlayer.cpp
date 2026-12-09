@@ -234,6 +234,16 @@ uint32_t OutputLayer::requiredAlphaBits() const
     return m_requiredAlphaBits;
 }
 
+ContentType OutputLayer::contentType() const
+{
+    return m_contentType;
+}
+
+void OutputLayer::setContentType(ContentType type)
+{
+    m_contentType = type;
+}
+
 void OutputLayer::setZpos(int zpos)
 {
     Q_ASSERT(zpos >= m_minZpos);

@@ -10,6 +10,7 @@
 #include "core/colorpipeline.h"
 #include "core/drm_formats.h"
 #include "core/rendertarget.h"
+#include "effect/globals.h"
 #include "kwin_export.h"
 #include "utils/filedescriptor.h"
 
@@ -151,6 +152,9 @@ public:
     void setRequiredAlphaBits(uint32_t bits);
     uint32_t requiredAlphaBits() const;
 
+    ContentType contentType() const;
+    void setContentType(ContentType type);
+
     void setZpos(int zpos);
     int zpos() const;
     int minZpos() const;
@@ -176,6 +180,7 @@ protected:
     ColorPipeline m_colorPipeline;
     std::shared_ptr<ColorDescription> m_color = ColorDescription::sRGB;
     RenderingIntent m_renderingIntent = RenderingIntent::Perceptual;
+    ContentType m_contentType = ContentType::None;
     QPointer<SurfaceItem> m_scanoutCandidate;
     QPointer<BackendOutput> m_output;
     uint32_t m_requiredAlphaBits = 0;

@@ -454,6 +454,7 @@ static bool prepareDirectScanout(RenderView *view, LogicalOutput *logicalOutput,
     layer->setBufferTransform(candidate->bufferTransform());
     layer->setOffloadTransform(candidate->bufferTransform().combine(backendOutput->transform().inverted()));
     layer->setColor(candidate->colorDescription(), candidate->renderingIntent(), ColorPipeline::create(candidate->colorDescription(), backendOutput->layerBlendingColor(), candidate->renderingIntent(), bufferType));
+    layer->setContentType(candidate->contentType());
     if (!layer->earlyScanoutChecks()) {
         return false;
     }
@@ -495,6 +496,7 @@ static std::optional<OutputLayerBeginFrameInfo> prepareRendering(RenderView *vie
     layer->setOffloadTransform(OutputTransform::Normal);
     layer->setBufferTransform(backendOutput->transform());
     layer->setColor(backendOutput->layerBlendingColor()->withHdrMetadata(reference, usedMaxLuminance), RenderingIntent::AbsoluteColorimetricNoAdaptation, ColorPipeline{});
+    layer->setContentType(frame && layer->type() == OutputLayerType::Primary ? frame->contentType().value_or(ContentType::None) : ContentType::None);
     layer->setRequiredAlphaBits(requiredAlphaBits);
     return layer->beginFrame(frame.get());
 }

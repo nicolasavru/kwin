@@ -16,6 +16,7 @@ struct wl_registry;
 struct wl_shm;
 struct zwp_linux_dmabuf_v1;
 struct wp_presentation;
+struct wp_content_type_manager_v1;
 struct wp_tearing_control_manager_v1;
 struct wp_fractional_scale_manager_v1;
 struct wp_single_pixel_buffer_manager_v1;
@@ -79,6 +80,7 @@ public:
     KWayland::Client::XdgShell *xdgShell() const;
     WaylandClient::LinuxDmabufV1 *linuxDmabuf() const;
     wp_presentation *presentationTime() const;
+    wp_content_type_manager_v1 *contentTypeManager() const;
     wp_tearing_control_manager_v1 *tearingControl() const;
     ColorManager *colorManager() const;
     wp_fractional_scale_manager_v1 *fractionalScale() const;
@@ -98,6 +100,7 @@ private:
     wl_registry *m_registry = nullptr;
     wl_shm *m_shm = nullptr;
     wp_presentation *m_presentationTime = nullptr;
+    wp_content_type_manager_v1 *m_contentTypeManager = nullptr;
     wp_tearing_control_manager_v1 *m_tearingControl = nullptr;
     wp_fractional_scale_manager_v1 *m_fractionalScaleV1 = nullptr;
     std::unique_ptr<WaylandClient::Viewporter> m_viewporter;

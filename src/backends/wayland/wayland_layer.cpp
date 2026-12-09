@@ -24,6 +24,7 @@
 #include <KWayland/Client/subsurface.h>
 #include <KWayland/Client/surface.h>
 
+#include "wayland-content-type-v1-client-protocol.h"
 #include "wayland-presentation-time-client-protocol.h"
 #include "wayland-tearing-control-v1-client-protocol.h"
 
@@ -31,6 +32,21 @@ namespace KWin
 {
 namespace Wayland
 {
+
+static uint32_t kwinToWaylandContentType(ContentType type)
+{
+    switch (type) {
+    case ContentType::None:
+        return WP_CONTENT_TYPE_V1_TYPE_NONE;
+    case ContentType::Photo:
+        return WP_CONTENT_TYPE_V1_TYPE_PHOTO;
+    case ContentType::Video:
+        return WP_CONTENT_TYPE_V1_TYPE_VIDEO;
+    case ContentType::Game:
+        return WP_CONTENT_TYPE_V1_TYPE_GAME;
+    }
+    Q_UNREACHABLE();
+}
 
 WaylandLayer::WaylandLayer(WaylandOutput *output, RenderBackend *backend, WaylandDisplay *display, OutputLayerType type, int zpos)
     : OutputLayer(output, type, zpos, zpos, zpos)
@@ -41,6 +57,9 @@ WaylandLayer::WaylandLayer(WaylandOutput *output, RenderBackend *backend, Waylan
 {
     // make presentation atomic with WaylandOutput::present
     m_subSurface->setMode(KWayland::Client::SubSurface::Mode::Synchronized);
+    if (auto manager = display->contentTypeManager()) {
+        m_contentTypeSurface = wp_content_type_manager_v1_get_surface_content_type(manager, *m_surface);
+    }
     if (auto manager = display->tearingControl()) {
         m_tearingControl = wp_tearing_control_manager_v1_get_tearing_control(manager, *m_surface);
     }
@@ -59,6 +78,9 @@ WaylandLayer::WaylandLayer(WaylandOutput *output, RenderBackend *backend, Waylan
 WaylandLayer::~WaylandLayer()
 {
     resetScanoutState();
+    if (m_contentTypeSurface) {
+        wp_content_type_v1_destroy(m_contentTypeSurface);
+    }
     if (m_tearingControl) {
         wp_tearing_control_v1_destroy(m_tearingControl);
     }
@@ -109,6 +131,10 @@ void WaylandLayer::commit(PresentationMode presentationMode)
         m_pendingBuffer.reset();
         m_pendingDamage = Region{};
         m_committedBuffer = nullptr;
+        if (m_contentTypeSurface && m_previousContentType != ContentType::None) {
+            wp_content_type_v1_set_content_type(m_contentTypeSurface, WP_CONTENT_TYPE_V1_TYPE_NONE);
+            m_previousContentType = ContentType::None;
+        }
         m_surface->attachBuffer((wl_buffer *)nullptr);
         m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
         return;
@@ -135,6 +161,10 @@ void WaylandLayer::commit(PresentationMode presentationMode)
         } else {
             wp_tearing_control_v1_set_presentation_hint(m_tearingControl, WP_TEARING_CONTROL_V1_PRESENTATION_HINT_VSYNC);
         }
+    }
+    if (m_contentTypeSurface && m_contentType != m_previousContentType) {
+        wp_content_type_v1_set_content_type(m_contentTypeSurface, kwinToWaylandContentType(m_contentType));
+        m_previousContentType = m_contentType;
     }
     if (m_pendingBuffer) {
         if (m_pendingScanout) {

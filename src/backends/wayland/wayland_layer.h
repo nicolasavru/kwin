@@ -26,6 +26,7 @@ class SubSurface;
 }
 
 struct wl_buffer;
+struct wp_content_type_v1;
 struct wp_presentation_feedback;
 struct wp_tearing_control_v1;
 struct wp_color_management_surface_v1;
@@ -86,11 +87,13 @@ protected:
     std::unique_ptr<KWayland::Client::Surface> m_surface;
     std::unique_ptr<KWayland::Client::SubSurface> m_subSurface;
     wp_presentation_feedback *m_presentationFeedback = nullptr;
+    wp_content_type_v1 *m_contentTypeSurface = nullptr;
     wp_tearing_control_v1 *m_tearingControl = nullptr;
     wp_color_management_surface_v1 *m_colorSurface = nullptr;
     wp_fractional_scale_v1 *m_fractionalScale = nullptr;
     std::unique_ptr<WaylandClient::Viewport> m_viewport;
     std::shared_ptr<ColorDescription> m_previousColor;
+    ContentType m_previousContentType = ContentType::None;
     GraphicsBufferRef m_pendingBuffer;
     Region m_pendingDamage;
     QPointer<GraphicsBuffer> m_committedBuffer;
