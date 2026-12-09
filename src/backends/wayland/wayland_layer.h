@@ -82,6 +82,7 @@ protected:
     WaylandDisplay *const m_display;
     DamageJournal m_damageJournal;
     std::shared_ptr<Swapchain> m_swapchain;
+    std::shared_ptr<Swapchain> m_shmSwapchain;
     std::shared_ptr<SwapchainSlot> m_currentSlot;
     uint32_t m_swapchainRequiredAlphaBits = 0;
     BackendOutput::ColorPowerTradeoff m_swapchainTradeoff = BackendOutput::ColorPowerTradeoff::PreferEfficiency;
@@ -122,6 +123,7 @@ private:
     RenderBackend *const m_renderBackend;
     WaylandDisplay *const m_display;
     std::shared_ptr<Swapchain> m_swapchain;
+    std::shared_ptr<Swapchain> m_shmSwapchain;
     std::shared_ptr<SwapchainSlot> m_buffer;
 };
 

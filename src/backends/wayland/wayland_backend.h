@@ -16,6 +16,7 @@
 #include "core/inputbackend.h"
 #include "core/inputdevice.h"
 #include "core/outputbackend.h"
+#include "core/shmgraphicsbufferallocator.h"
 #include "effect/globals.h"
 #include "utils/filedescriptor.h"
 // Qt
@@ -241,6 +242,7 @@ public:
     void removeVirtualOutput(BackendOutput *output) override;
 
     wl_buffer *importBuffer(GraphicsBuffer *graphicsBuffer);
+    GraphicsBufferAllocator *shmAllocator();
 
     DrmDevice *drmDevice() const;
 
@@ -270,6 +272,7 @@ private:
     QList<WaylandOutput *> m_outputs;
     bool m_pointerLockRequested = false;
     RenderDevice *m_renderDevice = nullptr;
+    ShmGraphicsBufferAllocator m_shmAllocator;
     std::map<GraphicsBuffer *, std::unique_ptr<WaylandBuffer>> m_buffers;
 };
 

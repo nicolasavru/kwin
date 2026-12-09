@@ -238,7 +238,7 @@ bool WaylandDisplay::initialize(const QString &socketName)
     m_registry = wl_display_get_registry(m_display);
     wl_registry_add_listener(m_registry, &registryListener, this);
     wl_display_roundtrip(m_display);
-    wl_display_roundtrip(m_display); // get dmabuf formats
+    wl_display_roundtrip(m_display); // get dmabuf and shm formats
 
     if (!m_compositor) {
         qCWarning(KWIN_WAYLAND_BACKEND, "wl_compositor isn't supported by the host compositor");
@@ -270,6 +270,10 @@ bool WaylandDisplay::initialize(const QString &socketName)
     }
     if (!m_presentationTime) {
         qCWarning(KWIN_WAYLAND_BACKEND, "wp_presentation_time isn't supported by the host compositor");
+        return false;
+    }
+    if (!m_linuxDmabuf && !m_shm) {
+        qCWarning(KWIN_WAYLAND_BACKEND, "Neither zwp_linux_dmabuf_v1 nor wl_shm is supported by the host compositor");
         return false;
     }
     if (!m_toplevelIconManager) {
@@ -316,6 +320,11 @@ KWayland::Client::RelativePointerManager *WaylandDisplay::relativePointerManager
 wl_shm *WaylandDisplay::shm() const
 {
     return m_shm;
+}
+
+const FormatModifierMap &WaylandDisplay::shmFormats() const
+{
+    return m_shmFormats;
 }
 
 KWayland::Client::Seat *WaylandDisplay::seat() const
@@ -383,6 +392,27 @@ zwp_keyboard_shortcuts_inhibit_manager_v1 *WaylandDisplay::keyboardShortcutsInhi
     return m_keyboardShortcutsInhibitManager;
 }
 
+static uint32_t wlShmFormatToDrmFormat(uint32_t format)
+{
+    switch (format) {
+    case WL_SHM_FORMAT_ARGB8888:
+        return DRM_FORMAT_ARGB8888;
+    case WL_SHM_FORMAT_XRGB8888:
+        return DRM_FORMAT_XRGB8888;
+    default:
+        return format;
+    }
+}
+
+void WaylandDisplay::shm_format(void *data, wl_shm *shm, uint32_t format)
+{
+    WaylandDisplay *display = static_cast<WaylandDisplay *>(data);
+    const uint32_t drmFormat = wlShmFormatToDrmFormat(format);
+    if (FormatInfo::get(drmFormat)) {
+        display->m_shmFormats[drmFormat].insert(DRM_FORMAT_MOD_LINEAR);
+    }
+}
+
 void WaylandDisplay::registry_global(void *data, wl_registry *registry, uint32_t name, const char *interface, uint32_t version)
 {
     WaylandDisplay *display = static_cast<WaylandDisplay *>(data);
@@ -395,6 +425,10 @@ void WaylandDisplay::registry_global(void *data, wl_registry *registry, uint32_t
         display->m_compositor->setup(static_cast<wl_compositor *>(wl_registry_bind(registry, name, &wl_compositor_interface, std::min(version, 4u))));
     } else if (strcmp(interface, wl_shm_interface.name) == 0) {
         display->m_shm = static_cast<wl_shm *>(wl_registry_bind(registry, name, &wl_shm_interface, std::min(version, 1u)));
+        static constexpr wl_shm_listener shmListener{
+            .format = shm_format,
+        };
+        wl_shm_add_listener(display->m_shm, &shmListener, display);
     } else if (strcmp(interface, wl_seat_interface.name) == 0) {
         display->m_seat = std::make_unique<KWayland::Client::Seat>();
         display->m_seat->setup(static_cast<wl_seat *>(wl_registry_bind(registry, name, &wl_seat_interface, std::min(version, 5u))));

@@ -659,6 +659,11 @@ void WaylandBackend::removeVirtualOutput(BackendOutput *output)
 
 static wl_buffer *importShmBuffer(WaylandDisplay *display, const ShmAttributes *attributes)
 {
+    if (!display->shm()) {
+        qCWarning(KWIN_WAYLAND_BACKEND) << "Cannot import shm buffer without wl_shm";
+        return nullptr;
+    }
+
     wl_shm_format format;
     switch (attributes->format) {
     case DRM_FORMAT_ARGB8888:
@@ -672,7 +677,10 @@ static wl_buffer *importShmBuffer(WaylandDisplay *display, const ShmAttributes *
         break;
     }
 
-    wl_shm_pool *pool = wl_shm_create_pool(display->shm(), attributes->fd.get(), attributes->size.height() * attributes->stride);
+    wl_shm_pool *pool = wl_shm_create_pool(display->shm(), attributes->fd.get(), int32_t(attributes->offset) + attributes->size.height() * attributes->stride);
+    if (!pool) {
+        return nullptr;
+    }
     wl_buffer *buffer = wl_shm_pool_create_buffer(pool,
                                                   attributes->offset,
                                                   attributes->size.width(),
@@ -686,10 +694,14 @@ static wl_buffer *importShmBuffer(WaylandDisplay *display, const ShmAttributes *
 
 wl_buffer *WaylandBackend::importBuffer(GraphicsBuffer *graphicsBuffer)
 {
-    auto &buffer = m_buffers[graphicsBuffer];
-    if (!buffer) {
+    auto it = m_buffers.find(graphicsBuffer);
+    if (it == m_buffers.end()) {
         wl_buffer *handle = nullptr;
         if (graphicsBuffer->dmabufAttributes()) {
+            if (!m_display->linuxDmabuf()) {
+                qCWarning(KWIN_WAYLAND_BACKEND) << "Cannot import dmabuf buffer without zwp_linux_dmabuf_v1";
+                return nullptr;
+            }
             handle = m_display->linuxDmabuf()->importBuffer(graphicsBuffer);
         } else if (const ShmAttributes *attributes = graphicsBuffer->shmAttributes()) {
             handle = importShmBuffer(m_display.get(), attributes);
@@ -697,8 +709,11 @@ wl_buffer *WaylandBackend::importBuffer(GraphicsBuffer *graphicsBuffer)
             qCWarning(KWIN_WAYLAND_BACKEND) << graphicsBuffer << "has unknown type";
             return nullptr;
         }
+        if (!handle) {
+            return nullptr;
+        }
 
-        buffer = std::make_unique<WaylandBuffer>(handle, graphicsBuffer);
+        auto buffer = std::make_unique<WaylandBuffer>(handle, graphicsBuffer);
         connect(buffer.get(), &WaylandBuffer::defunct, this, [this, graphicsBuffer]() {
             m_buffers.erase(graphicsBuffer);
         });
@@ -710,10 +725,16 @@ wl_buffer *WaylandBackend::importBuffer(GraphicsBuffer *graphicsBuffer)
             },
         };
         wl_buffer_add_listener(handle, &listener, buffer.get());
+        it = m_buffers.emplace(graphicsBuffer, std::move(buffer)).first;
     }
 
-    buffer->lock();
-    return buffer->handle();
+    it->second->lock();
+    return it->second->handle();
+}
+
+GraphicsBufferAllocator *WaylandBackend::shmAllocator()
+{
+    return &m_shmAllocator;
 }
 
 DrmDevice *WaylandBackend::drmDevice() const

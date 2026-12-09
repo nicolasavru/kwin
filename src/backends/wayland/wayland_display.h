@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "core/drm_formats.h"
+
 #include <QHash>
 #include <QObject>
 
@@ -77,6 +79,7 @@ public:
     KWayland::Client::XdgDecorationManager *xdgDecorationManager() const;
     KWayland::Client::SubCompositor *subCompositor() const;
     wl_shm *shm() const;
+    const FormatModifierMap &shmFormats() const;
     KWayland::Client::XdgShell *xdgShell() const;
     WaylandClient::LinuxDmabufV1 *linuxDmabuf() const;
     wp_presentation *presentationTime() const;
@@ -95,10 +98,12 @@ public Q_SLOTS:
 private:
     static void registry_global(void *data, wl_registry *registry, uint32_t name, const char *interface, uint32_t version);
     static void registry_global_remove(void *data, wl_registry *registry, uint32_t name);
+    static void shm_format(void *data, wl_shm *shm, uint32_t format);
 
     wl_display *m_display = nullptr;
     wl_registry *m_registry = nullptr;
     wl_shm *m_shm = nullptr;
+    FormatModifierMap m_shmFormats;
     wp_presentation *m_presentationTime = nullptr;
     wp_content_type_manager_v1 *m_contentTypeManager = nullptr;
     wp_tearing_control_manager_v1 *m_tearingControl = nullptr;
