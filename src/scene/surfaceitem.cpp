@@ -5,10 +5,13 @@
 */
 
 #include "scene/surfaceitem.h"
+#include "core/outputlayer.h"
 #include "core/pixelgrid.h"
 #include "scene/itemrenderer.h"
 #include "scene/scene.h"
 #include "scene/texture.h"
+
+#include <utility>
 
 using namespace std::chrono_literals;
 
@@ -103,6 +106,9 @@ void SurfaceItem::setBufferSize(const QSize &size)
 {
     if (m_bufferSize != size) {
         m_bufferSize = size;
+        for (auto &[layer, damage] : m_scanoutDamage) {
+            damage = Rect(QPoint(), m_bufferSize);
+        }
         discardQuads();
     }
 }
@@ -142,6 +148,9 @@ void SurfaceItem::addDamage(const Region &region)
     for (auto &[device, damage] : m_damage) {
         damage += region;
     }
+    for (auto &[layer, damage] : m_scanoutDamage) {
+        damage += region;
+    }
 
     const RectF sourceBox = m_bufferToSurfaceTransform.map(m_bufferSourceBox, m_bufferSize);
     const qreal xScale = sourceBox.width() / m_destinationSize.width();
@@ -173,6 +182,35 @@ Region SurfaceItem::damage(RenderDevice *device) const
 {
     const auto it = m_damage.find(device);
     return it == m_damage.end() ? Rect{QPoint(), m_bufferSize} : it->second;
+}
+
+Region SurfaceItem::takeScanoutDamage(OutputLayer *layer)
+{
+    if (!layer) {
+        return Rect(QPoint(), m_bufferSize);
+    }
+    const auto it = m_scanoutDamage.find(layer);
+    if (it == m_scanoutDamage.end()) {
+        connect(layer, &QObject::destroyed, this, &SurfaceItem::handleScanoutLayerDestroyed, Qt::UniqueConnection);
+        m_scanoutDamage.emplace(layer, Region{});
+        return Rect(QPoint(), m_bufferSize);
+    }
+    return std::exchange(it->second, Region{});
+}
+
+void SurfaceItem::resetScanoutDamage(OutputLayer *layer)
+{
+    if (!layer) {
+        return;
+    }
+    if (m_scanoutDamage.erase(layer) > 0) {
+        disconnect(layer, &QObject::destroyed, this, &SurfaceItem::handleScanoutLayerDestroyed);
+    }
+}
+
+void SurfaceItem::handleScanoutLayerDestroyed(QObject *layer)
+{
+    m_scanoutDamage.erase(static_cast<OutputLayer *>(layer));
 }
 
 Texture *SurfaceItem::texture(RenderDevice *device) const

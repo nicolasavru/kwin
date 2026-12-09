@@ -10,6 +10,7 @@
 #include "color_manager.h"
 #include "core/renderbackend.h"
 #include "core/renderdevice.h"
+#include "scene/surfaceitem.h"
 #include "swapchain.h"
 #include "wayland-client/linuxdmabuf.h"
 #include "wayland-client/viewporter.h"
@@ -57,12 +58,23 @@ WaylandLayer::WaylandLayer(WaylandOutput *output, RenderBackend *backend, Waylan
 
 WaylandLayer::~WaylandLayer()
 {
+    resetScanoutState();
     if (m_tearingControl) {
         wp_tearing_control_v1_destroy(m_tearingControl);
     }
     if (m_colorSurface) {
         wp_color_management_surface_v1_destroy(m_colorSurface);
     }
+}
+
+void WaylandLayer::resetScanoutState()
+{
+    if (m_presentedScanoutItem) {
+        m_presentedScanoutItem->resetScanoutDamage(this);
+        m_presentedScanoutItem = nullptr;
+    }
+    m_presentedScanoutBufferSize = QSize();
+    m_pendingScanout = false;
 }
 
 bool WaylandLayer::test() const
@@ -87,12 +99,16 @@ void WaylandLayer::setBuffer(GraphicsBuffer *buffer, const Region &deviceDamaged
 {
     m_pendingBuffer = buffer;
     m_pendingDamage = deviceDamagedRegion;
+    m_pendingScanout = false;
 }
 
 void WaylandLayer::commit(PresentationMode presentationMode)
 {
     if (!isEnabled()) {
+        resetScanoutState();
         m_pendingBuffer.reset();
+        m_pendingDamage = Region{};
+        m_committedBuffer = nullptr;
         m_surface->attachBuffer((wl_buffer *)nullptr);
         m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
         return;
@@ -121,10 +137,43 @@ void WaylandLayer::commit(PresentationMode presentationMode)
         }
     }
     if (m_pendingBuffer) {
-        m_surface->attachBuffer(output->backend()->importBuffer(m_pendingBuffer.get()));
-        m_surface->damageBuffer(QRegion(m_pendingDamage));
+        if (m_pendingScanout) {
+            const bool needsFullDamage = !m_scanoutCandidate
+                || m_presentedScanoutItem != m_scanoutCandidate
+                || m_presentedScanoutBufferSize != m_pendingBuffer->size();
+            if (needsFullDamage) {
+                if (m_presentedScanoutItem && m_presentedScanoutItem != m_scanoutCandidate) {
+                    m_presentedScanoutItem->resetScanoutDamage(this);
+                }
+                if (m_scanoutCandidate) {
+                    m_scanoutCandidate->resetScanoutDamage(this);
+                    (void)m_scanoutCandidate->takeScanoutDamage(this);
+                }
+                m_pendingDamage = Rect(QPoint(), m_pendingBuffer->size());
+                m_presentedScanoutItem = m_scanoutCandidate;
+                m_presentedScanoutBufferSize = m_pendingBuffer->size();
+            } else {
+                m_pendingDamage = m_scanoutCandidate->takeScanoutDamage(this) & Rect(QPoint(), m_pendingBuffer->size());
+            }
+            m_pendingScanout = false;
+        } else if (!m_committedBuffer || m_committedBuffer->size() != m_pendingBuffer->size()) {
+            m_pendingDamage = Rect(QPoint(), m_pendingBuffer->size());
+        }
+
+        if (m_committedBuffer != m_pendingBuffer.get() || !m_pendingDamage.isEmpty()) {
+            if (wl_buffer *nativeBuffer = output->backend()->importBuffer(m_pendingBuffer.get())) {
+                m_surface->attachBuffer(nativeBuffer);
+                if (!m_pendingDamage.isEmpty()) {
+                    m_surface->damageBuffer(QRegion(m_pendingDamage));
+                }
+                m_committedBuffer = m_pendingBuffer.get();
+            } else {
+                resetScanoutState();
+            }
+        }
         // WaylandBackend::importBuffer takes care of the buffers life time from here on
         m_pendingBuffer.reset();
+        m_pendingDamage = Region{};
     }
     m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
 }
@@ -141,6 +190,13 @@ KWayland::Client::SubSurface *WaylandLayer::subSurface() const
 
 std::optional<OutputLayerBeginFrameInfo> WaylandLayer::beginFrame(OutputFrame *frame)
 {
+    if (m_presentedScanoutItem || !m_presentedScanoutBufferSize.isEmpty()) {
+        resetScanoutState();
+        m_committedBuffer = nullptr;
+    } else {
+        m_pendingScanout = false;
+    }
+
     if (m_color != m_previousColor) {
         // need to force a full repaint
         m_damageJournal.clear();
@@ -201,8 +257,15 @@ bool WaylandLayer::earlyScanoutChecks()
 
 bool WaylandLayer::importScanoutBuffer(GraphicsBuffer *buffer, FileDescriptor &&syncFd, const std::shared_ptr<OutputFrame> &frame)
 {
-    setBuffer(buffer, Region::infinite());
+    m_damageJournal.clear();
+    setBuffer(buffer, Region{});
+    m_pendingScanout = true;
     return true;
+}
+
+SurfaceItem *WaylandLayer::presentedDirectScanoutItem() const
+{
+    return m_presentedScanoutItem.data();
 }
 
 FormatModifierMap WaylandLayer::supportedDrmFormats() const
@@ -212,6 +275,10 @@ FormatModifierMap WaylandLayer::supportedDrmFormats() const
 
 void WaylandLayer::releaseBuffers()
 {
+    resetScanoutState();
+    m_pendingBuffer.reset();
+    m_pendingDamage = Region{};
+    m_committedBuffer = nullptr;
     m_currentSlot.reset();
     m_swapchain.reset();
 }

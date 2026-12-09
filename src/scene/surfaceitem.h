@@ -18,6 +18,7 @@ namespace KWin
 
 class EglBackend;
 class GLTexture;
+class OutputLayer;
 class Texture;
 class Window;
 
@@ -54,6 +55,8 @@ public:
     RegionF mapFromBuffer(const Region &region) const;
 
     void addDamage(const Region &region);
+    Region takeScanoutDamage(OutputLayer *layer);
+    void resetScanoutDamage(OutputLayer *layer);
 
     Texture *texture(RenderDevice *device) const;
 
@@ -76,6 +79,7 @@ protected:
 
     void resetDamage(RenderDevice *Device);
     Region damage(RenderDevice *device) const;
+    void handleScanoutLayerDestroyed(QObject *layer);
 
     void preprocess(ItemRenderer *renderer) override;
     WindowQuadList buildQuads(ItemRenderer *renderer) const override;
@@ -91,6 +95,7 @@ protected:
     bool m_hasAlphaChannel = false;
     std::unordered_map<RenderDevice *, std::unique_ptr<Texture>> m_textures;
     std::unordered_map<RenderDevice *, Region> m_damage;
+    std::unordered_map<OutputLayer *, Region> m_scanoutDamage;
     std::deque<std::chrono::nanoseconds> m_lastDamageTimeDiffs;
     std::optional<std::chrono::nanoseconds> m_accumulatedTimeDiffs;
     std::optional<std::chrono::steady_clock::time_point> m_lastDamage;

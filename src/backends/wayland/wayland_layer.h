@@ -11,6 +11,9 @@
 #include "core/outputlayer.h"
 #include "utils/damagejournal.h"
 
+#include <QPointer>
+#include <QSize>
+
 namespace KWayland
 {
 namespace Client
@@ -60,6 +63,7 @@ public:
     bool endFrame(const Region &damagedDeviceRegion, FileDescriptor &&sync, OutputFrame *frame) override;
     bool earlyScanoutChecks() override;
     bool importScanoutBuffer(GraphicsBuffer *buffer, FileDescriptor &&syncFd, const std::shared_ptr<OutputFrame> &frame) override;
+    SurfaceItem *presentedDirectScanoutItem() const override;
     FormatModifierMap supportedDrmFormats() const override;
     void releaseBuffers() override;
 
@@ -71,6 +75,8 @@ public:
     KWayland::Client::SubSurface *subSurface() const;
 
 protected:
+    void resetScanoutState();
+
     RenderBackend *const m_backend;
     WaylandDisplay *const m_display;
     DamageJournal m_damageJournal;
@@ -87,6 +93,10 @@ protected:
     std::shared_ptr<ColorDescription> m_previousColor;
     GraphicsBufferRef m_pendingBuffer;
     Region m_pendingDamage;
+    QPointer<GraphicsBuffer> m_committedBuffer;
+    QPointer<SurfaceItem> m_presentedScanoutItem;
+    QSize m_presentedScanoutBufferSize;
+    bool m_pendingScanout = false;
 };
 
 class WaylandCursorLayer : public OutputLayer
