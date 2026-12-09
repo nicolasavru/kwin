@@ -83,6 +83,8 @@ protected:
     DamageJournal m_damageJournal;
     std::shared_ptr<Swapchain> m_swapchain;
     std::shared_ptr<SwapchainSlot> m_currentSlot;
+    uint32_t m_swapchainRequiredAlphaBits = 0;
+    BackendOutput::ColorPowerTradeoff m_swapchainTradeoff = BackendOutput::ColorPowerTradeoff::PreferEfficiency;
 
     std::unique_ptr<KWayland::Client::Surface> m_surface;
     std::unique_ptr<KWayland::Client::SubSurface> m_subSurface;

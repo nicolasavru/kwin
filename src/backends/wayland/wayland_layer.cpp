@@ -233,29 +233,43 @@ std::optional<OutputLayerBeginFrameInfo> WaylandLayer::beginFrame(OutputFrame *f
     }
 
     const QSize nativeSize = targetRect().size();
-    if (!m_swapchain || m_swapchain->size() != nativeSize) {
+    const BackendOutput::ColorPowerTradeoff tradeoff = m_output->colorPowerTradeoff();
+    if (!m_swapchain
+        || m_swapchain->size() != nativeSize
+        || m_swapchainRequiredAlphaBits != m_requiredAlphaBits
+        || m_swapchainTradeoff != tradeoff) {
         const FormatModifierMap formatTable = m_display->linuxDmabuf()->formats().intersected(m_backend->supportedFormats());
-        const auto suitableFormats = filterAndSortFormats(formatTable, m_requiredAlphaBits, m_output->colorPowerTradeoff());
-        for (const auto &candidate : suitableFormats) {
-            auto it = formatTable.constFind(candidate.drmFormat);
-            if (it == formatTable.constEnd()) {
-                continue;
+        const auto suitableFormats = filterAndSortFormats(formatTable, m_requiredAlphaBits, tradeoff);
+        if (m_swapchain && m_swapchain->size() == nativeSize && !suitableFormats.isEmpty() && suitableFormats.front().drmFormat == m_swapchain->format()) {
+            m_swapchainRequiredAlphaBits = m_requiredAlphaBits;
+            m_swapchainTradeoff = tradeoff;
+        } else {
+            std::shared_ptr<Swapchain> swapchain;
+            for (const auto &candidate : suitableFormats) {
+                auto it = formatTable.constFind(candidate.drmFormat);
+                if (it == formatTable.constEnd()) {
+                    continue;
+                }
+                GraphicsBufferOptions options{
+                    .size = nativeSize,
+                    .format = it.key(),
+                    .modifiers = it.value(),
+                    .software = false,
+                    .scanout = false,
+                };
+                swapchain = Swapchain::create(m_backend->renderDevice()->allocator(), options);
+                if (swapchain) {
+                    break;
+                }
             }
-            GraphicsBufferOptions options{
-                .size = nativeSize,
-                .format = it.key(),
-                .modifiers = it.value(),
-                .software = false,
-                .scanout = false,
-            };
-            m_swapchain = Swapchain::create(m_backend->renderDevice()->allocator(), options);
-            if (m_swapchain) {
-                break;
+            if (!swapchain) {
+                qCWarning(KWIN_WAYLAND_BACKEND) << "Could not find a suitable render format";
+                return std::nullopt;
             }
-        }
-        if (!m_swapchain) {
-            qCWarning(KWIN_WAYLAND_BACKEND) << "Could not find a suitable render format";
-            return std::nullopt;
+            m_swapchain = std::move(swapchain);
+            m_damageJournal.clear();
+            m_swapchainRequiredAlphaBits = m_requiredAlphaBits;
+            m_swapchainTradeoff = tradeoff;
         }
     }
 
@@ -311,6 +325,7 @@ void WaylandLayer::releaseBuffers()
     m_committedBuffer = nullptr;
     m_currentSlot.reset();
     m_swapchain.reset();
+    m_swapchainRequiredAlphaBits = 0;
 }
 
 WaylandCursorLayer::WaylandCursorLayer(WaylandOutput *output, RenderBackend *backend, WaylandDisplay *display)

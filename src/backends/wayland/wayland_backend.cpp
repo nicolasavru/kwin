@@ -13,6 +13,7 @@
 #include "core/gpumanager.h"
 #include "core/renderdevice.h"
 #include "input.h"
+#include "utils/envvar.h"
 #include "wayland-client/linuxdmabuf.h"
 #include "wayland_display.h"
 #include "wayland_layer.h"
@@ -30,6 +31,7 @@
 
 #include <QAbstractEventDispatcher>
 
+#include <algorithm>
 #include <drm_fourcc.h>
 #include <fcntl.h>
 #include <gbm.h>
@@ -521,15 +523,31 @@ void WaylandBackend::removeOutput(WaylandOutput *output)
     output->unref();
 }
 
+static constexpr int s_defaultUnderlayCount = 2;
+static constexpr int s_defaultOverlayCount = 8;
+static constexpr int s_maxLayerCount = 64;
+
+static int configuredLayerCount(const char *envVar, int defaultValue)
+{
+    return std::clamp(environmentVariableIntValue(envVar).value_or(defaultValue), 0, s_maxLayerCount);
+}
+
 void WaylandBackend::createLayers(WaylandOutput *output)
 {
+    const int underlayCount = configuredLayerCount("KWIN_WAYLAND_UNDERLAY_COUNT", s_defaultUnderlayCount);
+    const int overlayCount = configuredLayerCount("KWIN_WAYLAND_OVERLAY_COUNT", s_defaultOverlayCount);
+
     std::vector<std::unique_ptr<OutputLayer>> layers;
-    auto primary = std::make_unique<WaylandLayer>(output, m_renderBackend, m_display.get(), OutputLayerType::Primary, 0);
-    primary->subSurface()->placeAbove(output->surface());
-    layers.push_back(std::move(primary));
-    for (int z = 1; z < 5; z++) {
-        auto layer = std::make_unique<WaylandLayer>(output, m_renderBackend, m_display.get(), OutputLayerType::GenericLayer, z);
-        layer->subSurface()->placeAbove(static_cast<WaylandLayer *>(layers.back().get())->surface());
+    layers.reserve(size_t(underlayCount + 1 + overlayCount + 1));
+
+    // Stack all layers above the opaque black output surface from bottom to top:
+    // underlays (z < 0), primary (z == 0), then overlays (z > 0).
+    KWayland::Client::Surface *previousSurface = output->surface();
+    for (int z = -underlayCount; z <= overlayCount; ++z) {
+        const OutputLayerType type = z == 0 ? OutputLayerType::Primary : OutputLayerType::GenericLayer;
+        auto layer = std::make_unique<WaylandLayer>(output, m_renderBackend, m_display.get(), type, z);
+        layer->subSurface()->placeAbove(previousSurface);
+        previousSurface = layer->surface();
         layers.push_back(std::move(layer));
     }
     layers.push_back(std::make_unique<WaylandCursorLayer>(output, m_renderBackend, m_display.get()));
