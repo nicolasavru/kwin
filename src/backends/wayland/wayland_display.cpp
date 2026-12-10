@@ -48,6 +48,7 @@
 #include "wayland-tearing-control-v1-client-protocol.h"
 #include "wayland-viewporter-client-protocol.h"
 #include "wayland-xdg-decoration-unstable-v1-client-protocol.h"
+#include "wayland-xdg-output-unstable-v1-client-protocol.h"
 #include "wayland-xdg-shell-client-protocol.h"
 #include "wayland-xdg-toplevel-icon-v1-client-protocol.h"
 
@@ -164,6 +165,66 @@ private:
     bool m_quitting;
 };
 
+WaylandHostOutput::~WaylandHostOutput()
+{
+    if (xdgOutput) {
+        zxdg_output_v1_destroy(xdgOutput);
+    }
+    if (output) {
+        if (version >= WL_OUTPUT_RELEASE_SINCE_VERSION) {
+            wl_output_release(output);
+        } else {
+            wl_output_destroy(output);
+        }
+    }
+}
+
+bool WaylandHostOutput::isRotated90() const
+{
+    return transform == WL_OUTPUT_TRANSFORM_90
+        || transform == WL_OUTPUT_TRANSFORM_270
+        || transform == WL_OUTPUT_TRANSFORM_FLIPPED_90
+        || transform == WL_OUTPUT_TRANSFORM_FLIPPED_270;
+}
+
+QPoint WaylandHostOutput::effectivePosition() const
+{
+    return logicalPosition.value_or(geometryPosition);
+}
+
+QSize WaylandHostOutput::effectivePixelSize(const QSize &fallback) const
+{
+    QSize size = modeSize;
+    if (!size.isValid() || size.isEmpty()) {
+        return fallback;
+    }
+    if (isRotated90()) {
+        size.transpose();
+    }
+    return size;
+}
+
+qreal WaylandHostOutput::effectiveScale() const
+{
+    if (logicalSize.has_value()
+        && logicalSize->width() > 0
+        && logicalSize->height() > 0
+        && modeSize.width() > 0
+        && modeSize.height() > 0) {
+        QSize oriented = modeSize;
+        if (isRotated90()) {
+            oriented.transpose();
+        }
+        const qreal sx = qreal(oriented.width()) / qreal(logicalSize->width());
+        const qreal sy = qreal(oriented.height()) / qreal(logicalSize->height());
+        const qreal computed = 0.5 * (sx + sy);
+        if (computed > 0.0) {
+            return computed;
+        }
+    }
+    return scale > 0 ? qreal(scale) : 1.0;
+}
+
 WaylandDisplay::WaylandDisplay()
 {
 }
@@ -172,6 +233,11 @@ WaylandDisplay::~WaylandDisplay()
 {
     m_eventThread->stop();
     m_eventThread.reset();
+
+    m_hostOutputs.clear();
+    if (m_xdgOutputManager) {
+        zxdg_output_manager_v1_destroy(m_xdgOutputManager);
+    }
 
     m_compositor.reset();
     m_subCompositor.reset();
@@ -392,6 +458,162 @@ zwp_keyboard_shortcuts_inhibit_manager_v1 *WaylandDisplay::keyboardShortcutsInhi
     return m_keyboardShortcutsInhibitManager;
 }
 
+QList<WaylandHostOutput *> WaylandDisplay::hostOutputs() const
+{
+    QList<WaylandHostOutput *> result;
+    result.reserve(m_hostOutputs.size());
+    for (const auto &[_, hostOutput] : m_hostOutputs) {
+        if (hostOutput->ready) {
+            result.push_back(hostOutput.get());
+        }
+    }
+    return result;
+}
+
+void WaylandDisplay::attachXdgOutput(WaylandHostOutput *hostOutput)
+{
+    if (!m_xdgOutputManager || !hostOutput->output || hostOutput->xdgOutput) {
+        return;
+    }
+    hostOutput->xdgOutputVersion = m_xdgOutputManagerVersion;
+    hostOutput->xdgOutput = zxdg_output_manager_v1_get_xdg_output(m_xdgOutputManager, hostOutput->output);
+    static constexpr zxdg_output_v1_listener xdgOutputListener{
+        .logical_position = xdg_output_logical_position,
+        .logical_size = xdg_output_logical_size,
+        .done = xdg_output_done,
+        .name = xdg_output_name,
+        .description = xdg_output_description,
+    };
+    zxdg_output_v1_add_listener(hostOutput->xdgOutput, &xdgOutputListener, hostOutput);
+}
+
+void WaylandDisplay::commitHostOutput(WaylandHostOutput *hostOutput)
+{
+    const bool xdgReady = !hostOutput->xdgOutput || hostOutput->xdgDone;
+    if (!hostOutput->wlDone || !xdgReady) {
+        return;
+    }
+    if (!hostOutput->ready) {
+        hostOutput->ready = true;
+        hostOutput->pendingChanged = false;
+        Q_EMIT hostOutputAdded(hostOutput);
+    } else if (hostOutput->pendingChanged) {
+        hostOutput->pendingChanged = false;
+        Q_EMIT hostOutputChanged(hostOutput);
+    }
+}
+
+void WaylandDisplay::output_geometry(void *data, wl_output *, int32_t x, int32_t y, int32_t physicalWidth, int32_t physicalHeight, int32_t, const char *make, const char *model, int32_t transform)
+{
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    hostOutput->geometryPosition = QPoint(x, y);
+    hostOutput->physicalSize = QSize(physicalWidth, physicalHeight);
+    hostOutput->manufacturer = make ? QString::fromUtf8(make) : QString();
+    hostOutput->model = model ? QString::fromUtf8(model) : QString();
+    hostOutput->transform = transform;
+    hostOutput->pendingChanged = true;
+}
+
+void WaylandDisplay::output_mode(void *data, wl_output *, uint32_t flags, int32_t width, int32_t height, int32_t refresh)
+{
+    if (!(flags & WL_OUTPUT_MODE_CURRENT)) {
+        return;
+    }
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    hostOutput->modeSize = QSize(width, height);
+    hostOutput->refreshRate = refresh > 0 ? uint32_t(refresh) : 60'000u;
+    hostOutput->pendingChanged = true;
+    if (hostOutput->version < 2) {
+        hostOutput->wlDone = true;
+        hostOutput->display->commitHostOutput(hostOutput);
+    }
+}
+
+void WaylandDisplay::output_done(void *data, wl_output *)
+{
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    hostOutput->wlDone = true;
+    if (hostOutput->xdgOutput && hostOutput->xdgOutputVersion >= 3) {
+        hostOutput->xdgDone = true;
+    }
+    hostOutput->display->commitHostOutput(hostOutput);
+}
+
+void WaylandDisplay::output_scale(void *data, wl_output *, int32_t factor)
+{
+    if (factor <= 0) {
+        return;
+    }
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    hostOutput->scale = factor;
+    hostOutput->pendingChanged = true;
+}
+
+void WaylandDisplay::output_name(void *data, wl_output *, const char *name)
+{
+    if (!name) {
+        return;
+    }
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    hostOutput->name = QString::fromUtf8(name);
+    hostOutput->pendingChanged = true;
+}
+
+void WaylandDisplay::output_description(void *data, wl_output *, const char *description)
+{
+    if (!description) {
+        return;
+    }
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    hostOutput->description = QString::fromUtf8(description);
+    hostOutput->pendingChanged = true;
+}
+
+void WaylandDisplay::xdg_output_logical_position(void *data, zxdg_output_v1 *, int32_t x, int32_t y)
+{
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    hostOutput->logicalPosition = QPoint(x, y);
+    hostOutput->pendingChanged = true;
+}
+
+void WaylandDisplay::xdg_output_logical_size(void *data, zxdg_output_v1 *, int32_t width, int32_t height)
+{
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    hostOutput->logicalSize = QSize(width, height);
+    hostOutput->pendingChanged = true;
+}
+
+void WaylandDisplay::xdg_output_done(void *data, zxdg_output_v1 *)
+{
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    hostOutput->xdgDone = true;
+    hostOutput->display->commitHostOutput(hostOutput);
+}
+
+void WaylandDisplay::xdg_output_name(void *data, zxdg_output_v1 *, const char *name)
+{
+    if (!name) {
+        return;
+    }
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    if (hostOutput->name.isEmpty()) {
+        hostOutput->name = QString::fromUtf8(name);
+        hostOutput->pendingChanged = true;
+    }
+}
+
+void WaylandDisplay::xdg_output_description(void *data, zxdg_output_v1 *, const char *description)
+{
+    if (!description) {
+        return;
+    }
+    auto *hostOutput = static_cast<WaylandHostOutput *>(data);
+    if (hostOutput->description.isEmpty()) {
+        hostOutput->description = QString::fromUtf8(description);
+        hostOutput->pendingChanged = true;
+    }
+}
+
 static uint32_t wlShmFormatToDrmFormat(uint32_t format)
 {
     switch (format) {
@@ -475,11 +697,55 @@ void WaylandDisplay::registry_global(void *data, wl_registry *registry, uint32_t
         display->m_toplevelIconManager = reinterpret_cast<xdg_toplevel_icon_manager_v1 *>(wl_registry_bind(registry, name, &xdg_toplevel_icon_manager_v1_interface, 1));
     } else if (strcmp(interface, zwp_keyboard_shortcuts_inhibit_manager_v1_interface.name) == 0) {
         display->m_keyboardShortcutsInhibitManager = reinterpret_cast<zwp_keyboard_shortcuts_inhibit_manager_v1 *>(wl_registry_bind(registry, name, &zwp_keyboard_shortcuts_inhibit_manager_v1_interface, 1));
+    } else if (strcmp(interface, wl_output_interface.name) == 0) {
+        const uint32_t boundVersion = std::min(version, 4u);
+        auto hostOutput = std::make_unique<WaylandHostOutput>();
+        hostOutput->display = display;
+        hostOutput->registryName = name;
+        hostOutput->version = boundVersion;
+        hostOutput->output = static_cast<wl_output *>(wl_registry_bind(registry, name, &wl_output_interface, boundVersion));
+        static constexpr wl_output_listener outputListener{
+            .geometry = output_geometry,
+            .mode = output_mode,
+            .done = output_done,
+            .scale = output_scale,
+            .name = output_name,
+            .description = output_description,
+        };
+        wl_output_add_listener(hostOutput->output, &outputListener, hostOutput.get());
+        WaylandHostOutput *raw = hostOutput.get();
+        display->m_hostOutputs.emplace(name, std::move(hostOutput));
+        display->attachXdgOutput(raw);
+    } else if (strcmp(interface, zxdg_output_manager_v1_interface.name) == 0) {
+        if (display->m_xdgOutputManager) {
+            return;
+        }
+        display->m_xdgOutputManagerName = name;
+        display->m_xdgOutputManagerVersion = std::min(version, 3u);
+        display->m_xdgOutputManager = reinterpret_cast<zxdg_output_manager_v1 *>(wl_registry_bind(registry, name, &zxdg_output_manager_v1_interface, display->m_xdgOutputManagerVersion));
+        for (const auto &[_, hostOutput] : display->m_hostOutputs) {
+            display->attachXdgOutput(hostOutput.get());
+        }
     }
 }
 
 void WaylandDisplay::registry_global_remove(void *data, wl_registry *registry, uint32_t name)
 {
+    WaylandDisplay *display = static_cast<WaylandDisplay *>(data);
+    if (auto it = display->m_hostOutputs.find(name); it != display->m_hostOutputs.end()) {
+        auto hostOutput = std::move(it->second);
+        display->m_hostOutputs.erase(it);
+        if (hostOutput->ready) {
+            Q_EMIT display->hostOutputRemoved(hostOutput.get());
+        }
+        return;
+    }
+    if (display->m_xdgOutputManager && name == display->m_xdgOutputManagerName) {
+        zxdg_output_manager_v1_destroy(display->m_xdgOutputManager);
+        display->m_xdgOutputManager = nullptr;
+        display->m_xdgOutputManagerName = 0;
+        display->m_xdgOutputManagerVersion = 0;
+    }
 }
 
 }

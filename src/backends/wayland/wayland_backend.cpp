@@ -470,12 +470,32 @@ bool WaylandBackend::initialize()
     return true;
 }
 
-void WaylandBackend::createOutputs()
+BackendOutput::Capabilities WaylandBackend::defaultOutputCapabilities() const
 {
     BackendOutput::Capabilities caps = BackendOutput::Capability::Dpms;
     if (display()->tearingControl()) {
         caps |= BackendOutput::Capability::Tearing;
     }
+    return caps;
+}
+
+void WaylandBackend::createOutputs()
+{
+    m_mirrorHostOutputs = environmentVariableBoolValue("KWIN_WAYLAND_MIRROR_HOST_OUTPUTS").value_or(false);
+    if (m_mirrorHostOutputs) {
+        connect(m_display.get(), &WaylandDisplay::hostOutputAdded, this, &WaylandBackend::handleHostOutputAdded);
+        connect(m_display.get(), &WaylandDisplay::hostOutputChanged, this, &WaylandBackend::handleHostOutputChanged);
+        connect(m_display.get(), &WaylandDisplay::hostOutputRemoved, this, &WaylandBackend::handleHostOutputRemoved);
+        const auto initialOutputs = m_display->hostOutputs();
+        for (WaylandHostOutput *hostOutput : initialOutputs) {
+            handleHostOutputAdded(hostOutput);
+        }
+        wl_display_flush(m_display->nativeDisplay());
+        Q_EMIT outputsQueried();
+        return;
+    }
+
+    const BackendOutput::Capabilities caps = defaultOutputCapabilities();
 
     // we need to multiply the initial window size with the scale in order to
     // create an output window of this size in the end
@@ -485,6 +505,135 @@ void WaylandBackend::createOutputs()
     }
 
     Q_EMIT outputsQueried();
+}
+
+void WaylandBackend::handleHostOutputAdded(WaylandHostOutput *hostOutput)
+{
+    const uint32_t registryName = hostOutput->registryName;
+    if (m_mirroredOutputs.contains(registryName) || m_pendingMirroredOutputs.contains(registryName)) {
+        return;
+    }
+
+    const QString name = !hostOutput->name.isEmpty()
+        ? hostOutput->name
+        : QStringLiteral("WL-%1").arg(registryName);
+    const BackendOutput::Capabilities caps = defaultOutputCapabilities() | BackendOutput::Capability::ExternallyManagedScale;
+    const QSize fallbackPixelSize = m_options.outputSize * m_options.outputScale;
+
+    auto *waylandOutput = new WaylandOutput(name, caps, this);
+    waylandOutput->setHostOutputName(registryName);
+    waylandOutput->updateHostOutput(*hostOutput, fallbackPixelSize);
+    m_pendingMirroredOutputs.insert(registryName, waylandOutput);
+
+    connect(waylandOutput, &WaylandOutput::ready, this, [this, registryName, waylandOutput]() {
+        finalizeMirroredOutput(registryName, waylandOutput);
+    });
+
+    waylandOutput->init(
+        hostOutput->effectivePixelSize(fallbackPixelSize),
+        hostOutput->effectiveScale(),
+        /*fullscreen=*/true,
+        hostOutput->output,
+        hostOutput->refreshRate);
+    wl_display_flush(m_display->nativeDisplay());
+}
+
+void WaylandBackend::finalizeMirroredOutput(uint32_t registryName, WaylandOutput *output)
+{
+    auto it = m_pendingMirroredOutputs.find(registryName);
+    if (it == m_pendingMirroredOutputs.end() || it.value() != output) {
+        return;
+    }
+    m_pendingMirroredOutputs.erase(it);
+    m_mirroredOutputs.insert(registryName, output);
+    m_outputs.emplaceBack(output);
+
+    connect(output, &WaylandOutput::closeRequested, this, [this, output] {
+        if (m_outputs.count() == 1) {
+            qApp->quit();
+            return;
+        }
+
+        removeOutput(output);
+    });
+
+    if (m_renderBackend) {
+        createLayers(output);
+    }
+
+    syncMirroredOutputPositions();
+    Q_EMIT outputAdded(output);
+    Q_EMIT outputsQueried();
+}
+
+void WaylandBackend::handleHostOutputChanged(WaylandHostOutput *hostOutput)
+{
+    const uint32_t registryName = hostOutput->registryName;
+    const QSize fallbackPixelSize = m_options.outputSize * m_options.outputScale;
+
+    if (auto it = m_pendingMirroredOutputs.find(registryName); it != m_pendingMirroredOutputs.end()) {
+        it.value()->updateHostOutput(*hostOutput, fallbackPixelSize);
+        return;
+    }
+
+    auto it = m_mirroredOutputs.find(registryName);
+    if (it == m_mirroredOutputs.end()) {
+        return;
+    }
+    const bool stateChanged = it.value()->updateHostOutput(*hostOutput, fallbackPixelSize);
+    const bool posChanged = syncMirroredOutputPositions();
+    if (stateChanged || posChanged) {
+        Q_EMIT outputsQueried();
+    }
+}
+
+void WaylandBackend::handleHostOutputRemoved(WaylandHostOutput *hostOutput)
+{
+    const uint32_t registryName = hostOutput->registryName;
+    if (auto it = m_pendingMirroredOutputs.find(registryName); it != m_pendingMirroredOutputs.end()) {
+        WaylandOutput *pending = it.value();
+        m_pendingMirroredOutputs.erase(it);
+        delete pending;
+        return;
+    }
+
+    auto it = m_mirroredOutputs.find(registryName);
+    if (it == m_mirroredOutputs.end()) {
+        return;
+    }
+    WaylandOutput *output = it.value();
+    m_mirroredOutputs.erase(it);
+    removeOutput(output);
+}
+
+bool WaylandBackend::syncMirroredOutputPositions()
+{
+    QList<WaylandOutput *> mirrored;
+    mirrored.reserve(m_mirroredOutputs.size());
+    for (WaylandOutput *output : std::as_const(m_outputs)) {
+        if (output->hostOutputName().has_value()) {
+            mirrored.push_back(output);
+        }
+    }
+    bool distinct = true;
+    for (qsizetype i = 0; i < mirrored.size() && distinct; ++i) {
+        if (!mirrored[i]->hostPosition().has_value()) {
+            distinct = false;
+            break;
+        }
+        for (qsizetype j = i + 1; j < mirrored.size(); ++j) {
+            if (!mirrored[j]->hostPosition().has_value()
+                || *mirrored[i]->hostPosition() == *mirrored[j]->hostPosition()) {
+                distinct = false;
+                break;
+            }
+        }
+    }
+    bool changed = false;
+    for (WaylandOutput *output : mirrored) {
+        changed |= output->setUseHostPosition(distinct);
+    }
+    return changed;
 }
 
 WaylandOutput *WaylandBackend::createOutput(const QString &name, const QSize &size, qreal scale, bool fullscreen, BackendOutput::Capabilities capabilities)
@@ -517,7 +666,15 @@ WaylandOutput *WaylandBackend::createOutput(const QString &name, const QSize &si
 
 void WaylandBackend::removeOutput(WaylandOutput *output)
 {
+    if (const auto hostName = output->hostOutputName()) {
+        if (auto it = m_mirroredOutputs.find(*hostName); it != m_mirroredOutputs.end() && it.value() == output) {
+            m_mirroredOutputs.erase(it);
+        }
+    }
     m_outputs.removeOne(output);
+    if (m_mirrorHostOutputs) {
+        syncMirroredOutputPositions();
+    }
     Q_EMIT outputRemoved(output);
     Q_EMIT outputsQueried();
     output->unref();
@@ -556,6 +713,12 @@ void WaylandBackend::createLayers(WaylandOutput *output)
 
 void WaylandBackend::destroyOutputs()
 {
+    m_mirroredOutputs.clear();
+    const auto pending = m_pendingMirroredOutputs.values();
+    m_pendingMirroredOutputs.clear();
+    for (WaylandOutput *output : pending) {
+        delete output;
+    }
     while (!m_outputs.isEmpty()) {
         WaylandOutput *output = m_outputs.takeLast();
         Q_EMIT outputRemoved(output);

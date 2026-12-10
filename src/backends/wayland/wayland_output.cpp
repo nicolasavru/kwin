@@ -30,6 +30,7 @@
 #include "wayland-keyboard-shortcuts-inhibit-unstable-v1-client-protocol.h"
 #include "wayland-presentation-time-client-protocol.h"
 #include "wayland-tearing-control-v1-client-protocol.h"
+#include "wayland-xdg-shell-client-protocol.h"
 #include "wayland-xdg-toplevel-icon-v1-client-protocol.h"
 #include "workspace.h"
 
@@ -111,7 +112,26 @@ void WaylandCursor::sync()
 
 void WaylandOutput::handleFractionalScaleChanged(void *data, struct wp_fractional_scale_v1 *wp_fractional_scale_v1, uint32_t scale120)
 {
-    reinterpret_cast<WaylandOutput *>(data)->m_pendingScale = scale120 / 120.0;
+    if (scale120 == 0) {
+        return;
+    }
+    auto *output = reinterpret_cast<WaylandOutput *>(data);
+    output->m_hasFractionalScale = true;
+    const qreal newScale = scale120 / 120.0;
+    if (output->m_pendingScale == newScale) {
+        return;
+    }
+    output->m_pendingScale = newScale;
+    if (output->m_ready && !output->m_lastConfiguredSize.isEmpty() && !output->m_configureThrottleTimer.isActive()) {
+        auto mode = std::make_shared<OutputMode>(OutputModeline(output->m_lastConfiguredSize * output->m_pendingScale, output->m_refreshRate));
+        State next = output->m_state;
+        next.modes = {mode};
+        next.currentMode = mode;
+        next.scale = output->m_pendingScale;
+        next.scaleSetting = output->m_pendingScale;
+        output->setState(next);
+        Q_EMIT output->m_backend->outputsQueried();
+    }
 }
 
 const wp_fractional_scale_v1_listener WaylandOutput::s_fractionalScaleListener{
@@ -154,7 +174,7 @@ WaylandOutput::WaylandOutput(const QString &name, Capabilities capabilities, Way
 
     m_configureThrottleTimer.setSingleShot(true);
     connect(&m_configureThrottleTimer, &QTimer::timeout, this, [this]() {
-        applyConfigure(m_pendingConfigureSize, m_pendingConfigureSerial);
+        applyConfigure(m_pendingConfigureSize, m_pendingConfigureSerial, /*emitOutputsQueried=*/true);
     });
 
     updateWindowTitle();
@@ -176,6 +196,9 @@ WaylandOutput::~WaylandOutput()
     m_frames.clear();
     if (m_shortcutInhibition) {
         zwp_keyboard_shortcuts_inhibitor_v1_destroy(m_shortcutInhibition);
+    }
+    if (m_fractionalScale) {
+        wp_fractional_scale_v1_destroy(m_fractionalScale);
     }
     m_viewport.reset();
     m_xdgDecoration.reset();
@@ -378,7 +401,9 @@ void WaylandOutput::applyChanges(const OutputConfiguration &config)
     State next = m_state;
     next.enabled = props->enabled.value_or(m_state.enabled);
     next.transform = props->transform.value_or(m_state.transform);
-    next.position = props->pos.value_or(m_state.position);
+    next.position = (m_useHostPosition && m_hostPosition.has_value())
+        ? *m_hostPosition
+        : props->pos.value_or(m_state.position);
     // intentionally ignored, as it would get overwritten
     // with the fractional scale protocol anyways
     // next.scale = props->scale.value_or(m_state.scale);
@@ -405,6 +430,84 @@ void WaylandOutput::applyChanges(const OutputConfiguration &config)
 bool WaylandOutput::isReady() const
 {
     return m_ready;
+}
+
+std::optional<uint32_t> WaylandOutput::hostOutputName() const
+{
+    return m_hostOutputName;
+}
+
+void WaylandOutput::setHostOutputName(uint32_t registryName)
+{
+    m_hostOutputName = registryName;
+}
+
+std::optional<QPoint> WaylandOutput::hostPosition() const
+{
+    return m_hostPosition;
+}
+
+bool WaylandOutput::setUseHostPosition(bool useHostPosition)
+{
+    m_useHostPosition = useHostPosition;
+    if (m_useHostPosition && m_hostPosition.has_value() && m_state.position != *m_hostPosition) {
+        State next = m_state;
+        next.position = *m_hostPosition;
+        setState(next);
+        return true;
+    }
+    return false;
+}
+
+bool WaylandOutput::updateHostOutput(const WaylandHostOutput &hostOutput, const QSize &fallbackPixelSize)
+{
+    Information info = m_information;
+    const QString model = !hostOutput.model.isEmpty() ? hostOutput.model : info.name;
+    if (info.manufacturer != hostOutput.manufacturer
+        || info.model != model
+        || info.physicalSize != hostOutput.physicalSize) {
+        info.manufacturer = hostOutput.manufacturer;
+        info.model = model;
+        info.physicalSize = hostOutput.physicalSize;
+        setInformation(info);
+    }
+
+    m_hostPosition = hostOutput.effectivePosition();
+    const uint32_t targetRefresh = hostOutput.refreshRate > 0 ? hostOutput.refreshRate : 60'000u;
+    const qreal hostScale = hostOutput.effectiveScale();
+    if (!m_hasFractionalScale) {
+        m_pendingScale = hostScale;
+    }
+
+    State next = m_state;
+    bool stateChanged = false;
+    if (m_useHostPosition && next.position != *m_hostPosition) {
+        next.position = *m_hostPosition;
+        stateChanged = true;
+    }
+
+    const QSize targetPixelSize = m_lastConfiguredSize.isEmpty()
+        ? hostOutput.effectivePixelSize(fallbackPixelSize)
+        : m_lastConfiguredSize * m_pendingScale;
+    const bool modeChanged = !m_state.currentMode
+        || m_state.currentMode->size() != targetPixelSize
+        || m_refreshRate != targetRefresh;
+    const bool scaleChanged = m_state.scale != m_pendingScale || m_state.scaleSetting != m_pendingScale;
+    if (modeChanged || scaleChanged) {
+        m_refreshRate = targetRefresh;
+        m_renderLoop->setRefreshRate(m_refreshRate);
+        auto mode = std::make_shared<OutputMode>(OutputModeline(targetPixelSize, m_refreshRate));
+        next.modes = {mode};
+        next.currentMode = mode;
+        next.scale = m_pendingScale;
+        next.scaleSetting = m_pendingScale;
+        stateChanged = true;
+    }
+
+    if (stateChanged) {
+        setState(next);
+    }
+    return stateChanged;
 }
 
 KWayland::Client::Surface *WaylandOutput::surface() const
@@ -435,19 +538,28 @@ std::expected<void, OutputError> WaylandOutput::presentAsync(OutputLayer *layer,
     }
 }
 
-void WaylandOutput::init(const QSize &pixelSize, qreal scale, bool fullscreen)
+void WaylandOutput::init(const QSize &pixelSize, qreal scale, bool fullscreen, wl_output *fullscreenOutput, uint32_t refreshRate)
 {
+    m_refreshRate = refreshRate > 0 ? refreshRate : 60'000u;
+    if (!m_hasFractionalScale) {
+        m_pendingScale = scale;
+    }
     m_renderLoop->setRefreshRate(m_refreshRate);
 
     auto mode = std::make_shared<OutputMode>(OutputModeline(pixelSize, m_refreshRate));
 
-    State initialState;
+    State initialState = m_state;
     initialState.modes = {mode};
     initialState.currentMode = mode;
     initialState.scale = scale;
+    initialState.scaleSetting = scale;
     setState(initialState);
 
-    m_xdgShellSurface->setFullscreen(fullscreen);
+    if (fullscreen && fullscreenOutput) {
+        xdg_toplevel_set_fullscreen(*m_xdgShellSurface, fullscreenOutput);
+    } else {
+        m_xdgShellSurface->setFullscreen(fullscreen);
+    }
     m_surface->commit(KWayland::Client::Surface::CommitFlag::None);
 }
 
@@ -456,7 +568,8 @@ void WaylandOutput::handleConfigure(const QSize &size, XdgShellSurface::States s
     if (!m_ready) {
         m_ready = true;
 
-        applyConfigure(size, serial);
+        applyConfigure(size, serial, /*emitOutputsQueried=*/false);
+        Q_EMIT ready();
     } else {
         // LogicalOutput resizing is a resource intensive task, so the configure events are throttled.
         m_pendingConfigureSerial = serial;
@@ -468,19 +581,23 @@ void WaylandOutput::handleConfigure(const QSize &size, XdgShellSurface::States s
     }
 }
 
-void WaylandOutput::applyConfigure(const QSize &size, quint32 serial)
+void WaylandOutput::applyConfigure(const QSize &size, quint32 serial, bool emitOutputsQueried)
 {
     m_xdgShellSurface->ackConfigure(serial);
     if (!size.isEmpty()) {
+        m_lastConfiguredSize = size;
         auto mode = std::make_shared<OutputMode>(OutputModeline(size * m_pendingScale, m_refreshRate));
 
         State next = m_state;
         next.modes = {mode};
         next.currentMode = mode;
         next.scale = m_pendingScale;
+        next.scaleSetting = m_pendingScale;
         setState(next);
 
-        Q_EMIT m_backend->outputsQueried();
+        if (emitOutputsQueried) {
+            Q_EMIT m_backend->outputsQueried();
+        }
     }
 }
 

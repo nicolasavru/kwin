@@ -62,6 +62,7 @@ class WaylandSeat;
 class WaylandOutput;
 class WaylandEglBackend;
 class WaylandDisplay;
+struct WaylandHostOutput;
 
 class WaylandInputDevice : public InputDevice
 {
@@ -259,17 +260,26 @@ Q_SIGNALS:
     void pointerLockChanged(bool locked);
 
 private:
+    BackendOutput::Capabilities defaultOutputCapabilities() const;
     void createOutputs();
     void destroyOutputs();
     WaylandOutput *createOutput(const QString &name, const QSize &size, qreal scale, bool fullscreen, BackendOutput::Capabilities capabilities);
+    void handleHostOutputAdded(WaylandHostOutput *hostOutput);
+    void handleHostOutputChanged(WaylandHostOutput *hostOutput);
+    void handleHostOutputRemoved(WaylandHostOutput *hostOutput);
+    void finalizeMirroredOutput(uint32_t registryName, WaylandOutput *output);
+    bool syncMirroredOutputPositions();
     void removeOutput(WaylandOutput *output);
     void createLayers(WaylandOutput *output);
 
     WaylandBackendOptions m_options;
+    bool m_mirrorHostOutputs = false;
     std::unique_ptr<WaylandDisplay> m_display;
     std::unique_ptr<WaylandSeat> m_seat;
     WaylandEglBackend *m_eglBackend = nullptr;
     QList<WaylandOutput *> m_outputs;
+    QHash<uint32_t, WaylandOutput *> m_mirroredOutputs;
+    QHash<uint32_t, WaylandOutput *> m_pendingMirroredOutputs;
     bool m_pointerLockRequested = false;
     RenderDevice *m_renderDevice = nullptr;
     ShmGraphicsBufferAllocator m_shmAllocator;

@@ -12,9 +12,11 @@
 
 #include <KWayland/Client/xdgshell.h>
 #include <QObject>
+#include <QPoint>
 #include <QSize>
 #include <QTimer>
 #include <deque>
+#include <optional>
 
 namespace KWayland
 {
@@ -30,6 +32,7 @@ class XdgDecoration;
 }
 
 struct wl_buffer;
+struct wl_output;
 struct wp_presentation_feedback;
 struct wp_tearing_control_v1;
 struct wp_color_management_surface_v1;
@@ -55,6 +58,7 @@ namespace Wayland
 
 class WaylandBackend;
 class ColorSurfaceFeedback;
+struct WaylandHostOutput;
 
 class WaylandCursor
 {
@@ -90,9 +94,14 @@ public:
 
     std::expected<void, OutputError> presentAsync(OutputLayer *layer, std::optional<std::chrono::nanoseconds> allowedVrrDelay) override;
 
-    void init(const QSize &pixelSize, qreal scale, bool fullscreen);
+    void init(const QSize &pixelSize, qreal scale, bool fullscreen, wl_output *fullscreenOutput = nullptr, uint32_t refreshRate = 60'000);
 
     bool isReady() const;
+    std::optional<uint32_t> hostOutputName() const;
+    void setHostOutputName(uint32_t registryName);
+    std::optional<QPoint> hostPosition() const;
+    bool setUseHostPosition(bool useHostPosition);
+    bool updateHostOutput(const WaylandHostOutput &hostOutput, const QSize &fallbackPixelSize);
     KWayland::Client::Surface *surface() const;
     WaylandCursor *cursor() const;
     WaylandBackend *backend() const;
@@ -111,12 +120,13 @@ public:
     QList<OutputLayer *> compatibleOutputLayers() const override;
 
 Q_SIGNALS:
+    void ready();
     void closeRequested();
 
 private:
     void handleConfigure(const QSize &size, KWayland::Client::XdgShellSurface::States states, quint32 serial);
     void updateWindowTitle();
-    void applyConfigure(const QSize &size, quint32 serial);
+    void applyConfigure(const QSize &size, quint32 serial, bool emitOutputsQueried);
     void updateColor();
     void inhibitShortcuts(bool inhibit);
 
@@ -156,6 +166,11 @@ private:
     zwp_keyboard_shortcuts_inhibitor_v1 *m_shortcutInhibition = nullptr;
     uint32_t m_refreshRate = 60'000;
     qreal m_pendingScale = 1.0;
+    bool m_hasFractionalScale = false;
+    QSize m_lastConfiguredSize;
+    std::optional<uint32_t> m_hostOutputName;
+    std::optional<QPoint> m_hostPosition;
+    bool m_useHostPosition = false;
 };
 
 } // namespace Wayland
